@@ -1,0 +1,23 @@
+[package]
+name = "sigmaos-comm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+authors = ["SigmaOS Contributors"]
+description = "SigmaOS comm — compare sorted files line by line"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "sigmaos_comm"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "comm"
+path = "src/main.rs"
+
+[dependencies]
+
+[dev-dependencies]
+pretty_assertions = "1.4"

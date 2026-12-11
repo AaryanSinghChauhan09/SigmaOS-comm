@@ -1,0 +1,17 @@
+[component]
+name = "SigmaOS-comm"
+tier = 2
+stability = "stable"
+language = "rust"
+license = "GPL-3.0-or-later"
+description = "comm(1)-compatible line comparison tool"
+upstream = []
+
+[contract]
+provides = ["comm"]
+depends_on = []
+
+[maturity]
+status = "Implemented"
+test_evidence = "comm integration tests green"
+next_milestone = "Maintained"
