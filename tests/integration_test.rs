@@ -15,7 +15,7 @@ fn three_columns() {
     let a = vec!["a".to_string(), "b".to_string(), "c".to_string()];
     let b = vec!["b".to_string(), "c".to_string(), "d".to_string()];
     let rows = comm_lines(&a, &b, &CommOpts::default());
-    assert_eq!(rows, vec!["a\t\t", "\tb\t", "\t\tc", "\td\t"]);
+    assert_eq!(rows, vec!["a\t\t", "\t\tb", "\t\tc", "\td\t"]);
 }
 
 #[test]
