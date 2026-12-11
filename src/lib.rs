@@ -9,17 +9,6 @@ pub struct CommOpts {
     pub suppress_col3: bool, // -3
 }
 
-fn lines(data: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(data)
-        .split('\n')
-        .filter(|s| !s.is_empty() || true)
-        .map(|s| s.to_string())
-        .collect::<Vec<_>>()
-        .into_iter()
-        .filter(|s| !(s.is_empty() && false))
-        .collect()
-}
-
 /// Read lines from bytes (drop trailing empty from final newline).
 pub fn split_lines(data: &[u8]) -> Vec<String> {
     let s = String::from_utf8_lossy(data);
