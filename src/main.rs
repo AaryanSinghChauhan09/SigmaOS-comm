@@ -1,57 +1,400 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #![forbid(unsafe_code)]
-use sigmaos_comm::{comm_lines, split_lines, CommOpts};
+//! CLI for the SigmaOS `comm` port — faithful to GNU coreutils comm:
+//! getopt_long emulation (`123z` + long options, permuting),
+//! `--output-delimiter`, `--total`, `--check-order`/`--nocheck-order`,
+//! `-z`, `-` shared standard input, and GNU-identical diagnostics.
+
+use sigmaos_comm::{
+    comm_compare, os_error_text, write_total, CheckOrder, CommConfig, CompareError, Diag,
+    LineSource, SharedStdin, StdinHandle,
+};
 use std::env;
-use std::fs;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, BufReader, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::process::ExitCode;
 
-fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "--version") {
-        println!("Usage: comm [OPTION]... FILE1 FILE2\n\nCompare two sorted files line by line.\n\n  -1            suppress lines unique to FILE1\n  -2            suppress lines unique to FILE2\n  -3            suppress lines that appear in both\n      --help        display this help and exit\n      --version     output version information and exit");
-        return ExitCode::SUCCESS;
+const VERSION: &str = "comm (GNU coreutils) 9.4\n\
+Copyright (C) 2023 Free Software Foundation, Inc.\n\
+License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.\n\
+This is free software: you are free to change and redistribute it.\n\
+There is NO WARRANTY, to the extent permitted by law.\n\
+\n\
+Written by Richard M. Stallman and David MacKenzie.\n";
+
+const HELP_TEMPLATE: &str = r#"Usage: {prog} [OPTION]... FILE1 FILE2
+Compare sorted files FILE1 and FILE2 line by line.
+
+When FILE1 or FILE2 (not both) is -, read standard input.
+
+With no options, produce three-column output.  Column one contains
+lines unique to FILE1, column two contains lines unique to FILE2,
+and column three contains lines common to both files.
+
+  -1                      suppress column 1 (lines unique to FILE1)
+  -2                      suppress column 2 (lines unique to FILE2)
+  -3                      suppress column 3 (lines that appear in both files)
+
+      --check-order       check that the input is correctly sorted, even
+                            if all input lines are pairable
+      --nocheck-order     do not check that the input is correctly sorted
+      --output-delimiter=STR  separate columns with STR
+      --total             output a summary
+  -z, --zero-terminated   line delimiter is NUL, not newline
+      --help        display this help and exit
+      --version     output version information and exit
+
+Note, comparisons honor the rules specified by 'LC_COLLATE'.
+
+Examples:
+  comm -12 file1 file2  Print only lines present in both file1 and file2.
+  comm -3 file1 file2  Print lines in file1 not in file2, and vice versa.
+
+GNU coreutils online help: <https://www.gnu.org/software/coreutils/>
+Full documentation <https://www.gnu.org/software/coreutils/comm>
+or available locally via: info '(coreutils) comm invocation'
+"#;
+
+fn help_text() -> String {
+    HELP_TEMPLATE.replace("{prog}", &prog())
+}
+
+fn prog() -> String {
+    env::args_os()
+        .next()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "comm".into())
+}
+
+/// quote(): locale quoting style → ‘…’ (operand diagnostics).
+fn lquote(name: &[u8]) -> String {
+    format!("‘{}’", String::from_utf8_lossy(name))
+}
+
+fn try_help() -> ! {
+    eprintln!("Try '{} --help' for more information.", prog());
+    std::process::exit(1);
+}
+
+fn fatal(msg: &str) -> ! {
+    eprintln!("{}: {}", prog(), msg);
+    std::process::exit(1);
+}
+
+/// quotef(): shell-escape style — raw when simple, '…' otherwise.
+fn quotef(name: &[u8]) -> String {
+    let simple = name
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'+'));
+    if simple && !name.is_empty() {
+        String::from_utf8_lossy(name).into_owned()
+    } else {
+        let inner: String = name
+            .iter()
+            .flat_map(|&b| {
+                if b == b'\'' {
+                    "'\\''".chars().collect::<Vec<_>>()
+                } else {
+                    vec![b as char]
+                }
+            })
+            .collect();
+        format!("'{}'", inner)
     }
-    let mut o = CommOpts::default();
-    let mut files: Vec<String> = Vec::new();
-    for a in &args {
-        match a.as_str() {
-            "-1" => o.suppress_col1 = true,
-            "-2" => o.suppress_col2 = true,
-            "-3" => o.suppress_col3 = true,
-            s if s.starts_with('-') && s.len() > 1 => {
-                for c in s[1..].chars() {
-                    match c {
-                        '1' => o.suppress_col1 = true,
-                        '2' => o.suppress_col2 = true,
-                        '3' => o.suppress_col3 = true,
-                        _ => {
-                            eprintln!("comm: invalid option -- '{c}'");
-                            eprintln!("Try 'comm --help' for more information.");
-                            return ExitCode::from(1);
+}
+
+// ---- getopt_long emulation ("123z", permuting) ----
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LongKind {
+    CheckOrder,
+    NoCheckOrder,
+    OutputDelimiter,
+    Total,
+    ZeroTerminated,
+    Help,
+    Version,
+}
+
+const LONGOPTS: &[(&str, LongKind, bool)] = &[
+    ("check-order", LongKind::CheckOrder, false),
+    ("nocheck-order", LongKind::NoCheckOrder, false),
+    ("output-delimiter", LongKind::OutputDelimiter, true),
+    ("total", LongKind::Total, false),
+    ("zero-terminated", LongKind::ZeroTerminated, false),
+    ("help", LongKind::Help, false),
+    ("version", LongKind::Version, false),
+];
+
+fn resolve_long(name: &[u8]) -> Result<(LongKind, bool), String> {
+    let n = String::from_utf8_lossy(name);
+    let matches: Vec<(LongKind, bool)> = LONGOPTS
+        .iter()
+        .filter(|(lname, _, _)| lname.starts_with(n.as_ref()))
+        .map(|(_, k, a)| (*k, *a))
+        .collect();
+    let names: Vec<&str> = LONGOPTS
+        .iter()
+        .filter(|(lname, _, _)| lname.starts_with(n.as_ref()))
+        .map(|(lname, _, _)| *lname)
+        .collect();
+    match names.len() {
+        0 => Err(format!("unrecognized option '--{}'", n)),
+        1 => Ok(matches[0]),
+        _ => {
+            let poss: Vec<String> = names.iter().map(|s| format!("'--{}'", s)).collect();
+            Err(format!(
+                "option '--{}' is ambiguous; possibilities: {}",
+                n,
+                poss.join(" ")
+            ))
+        }
+    }
+}
+
+struct Opts {
+    cfg: CommConfig,
+    delim_arg: Option<Vec<u8>>,
+    files: Vec<Vec<u8>>,
+    help: bool,
+    version: bool,
+}
+
+fn getopt_error(msg: String) -> ! {
+    eprintln!("{}: {}", prog(), msg);
+    try_help();
+}
+
+fn apply(o: &mut Opts, kind: LongKind, arg: Option<&[u8]>) {
+    match kind {
+        LongKind::CheckOrder => o.cfg.check_order = CheckOrder::Enabled,
+        LongKind::NoCheckOrder => o.cfg.check_order = CheckOrder::Disabled,
+        LongKind::Total => o.cfg.total = true,
+        LongKind::ZeroTerminated => o.cfg.delim = 0,
+        LongKind::Help => o.help = true,
+        LongKind::Version => o.version = true,
+        LongKind::OutputDelimiter => {
+            let a = arg.unwrap_or(b"");
+            // GNU: col_sep_len = *optarg ? strlen(optarg) : 1 — an
+            // empty argument yields a single NUL separator byte.
+            let new_sep: Vec<u8> = if a.is_empty() { vec![0] } else { a.to_vec() };
+            if o.delim_arg.is_some() && o.delim_arg.as_deref() != Some(&new_sep[..]) {
+                fatal("multiple output delimiters specified");
+            }
+            o.delim_arg = Some(new_sep);
+        }
+    }
+}
+
+fn parse_args(args: &[OsString]) -> Opts {
+    let mut o = Opts {
+        cfg: CommConfig::default(),
+        delim_arg: None,
+        files: Vec::new(),
+        help: false,
+        version: false,
+    };
+    let raw: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
+
+    // GNU getopt permutes: options may follow operands.
+    let mut i = 1usize;
+    let mut end_opts = false;
+    while i < raw.len() {
+        let a = raw[i];
+        if !end_opts && a.len() > 1 && a[0] == b'-' {
+            if a == b"--" {
+                end_opts = true;
+                i += 1;
+                continue;
+            }
+            if a.starts_with(b"--") {
+                let body = &a[2..];
+                let eq = body.iter().position(|&b| b == b'=');
+                let (name, inline) = match eq {
+                    Some(pos) => (&body[..pos], Some(&body[pos + 1..])),
+                    None => (body, None),
+                };
+                let (kind, has_arg) = match resolve_long(name) {
+                    Ok(k) => k,
+                    Err(mut e) => {
+                        if e.starts_with("unrecognized option") {
+                            e = format!(
+                                "unrecognized option '--{}'",
+                                String::from_utf8_lossy(body)
+                            );
                         }
+                        getopt_error(e);
+                    }
+                };
+                let val: Option<Vec<u8>> = if has_arg {
+                    match inline {
+                        Some(v) => Some(v.to_vec()),
+                        None => {
+                            if i + 1 < raw.len() {
+                                i += 1;
+                                Some(raw[i].to_vec())
+                            } else {
+                                getopt_error(format!(
+                                    "option '--{}' requires an argument",
+                                    String::from_utf8_lossy(name)
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    if inline.is_some() {
+                        getopt_error(format!(
+                            "option '--{}' doesn't allow an argument",
+                            String::from_utf8_lossy(name)
+                        ));
+                    }
+                    None
+                };
+                apply(&mut o, kind, val.as_deref());
+            } else {
+                // short cluster: only '1' '2' '3' 'z'
+                for &c in &a[1..] {
+                    match c {
+                        b'1' => o.cfg.only_file_1 = false,
+                        b'2' => o.cfg.only_file_2 = false,
+                        b'3' => o.cfg.both = false,
+                        b'z' => o.cfg.delim = 0,
+                        _ => getopt_error(format!("invalid option -- '{}'", c as char)),
                     }
                 }
             }
-            _ => files.push(a.clone()),
+            i += 1;
+            continue;
+        }
+        o.files.push(a.to_vec());
+        i += 1;
+    }
+    o
+}
+
+/// One opened input: either a real file or a shared-stdin handle.
+enum Input {
+    File(BufReader<File>),
+    Stdin(StdinHandle<io::Stdin>),
+}
+
+impl LineSource for Input {
+    fn read_record(&mut self, delim: u8, buf: &mut Vec<u8>) -> io::Result<bool> {
+        match self {
+            Input::File(r) => r.read_record(delim, buf),
+            Input::Stdin(h) => h.read_record(delim, buf),
         }
     }
-    if files.len() != 2 {
-        eprintln!("comm: missing operand");
-        eprintln!("Try 'comm --help' for more information.");
-        return ExitCode::from(1);
+}
+
+fn open_input(name: &[u8], shared: &SharedStdin<io::Stdin>) -> io::Result<Input> {
+    if name == b"-" {
+        Ok(Input::Stdin(shared.handle()))
+    } else {
+        File::open(std::ffi::OsStr::from_bytes(name)).map(|f| Input::File(BufReader::new(f)))
     }
-    let read = |f: &str| -> Result<Vec<String>, String> {
-        let data = fs::read(f).map_err(|e| format!("{f}: {e}"))?;
-        Ok(split_lines(&data))
-    };
-    let (a, b) = match (read(&files[0]), read(&files[1])) {
-        (Ok(a), Ok(b)) => (a, b),
-        (Err(e), _) | (_, Err(e)) => {
-            eprintln!("comm: {e}");
-            return ExitCode::from(1);
+}
+
+fn main() -> ExitCode {
+    let args: Vec<OsString> = env::args_os().collect();
+    let mut o = parse_args(&args);
+
+    if o.help {
+        print!("{}", help_text());
+        return ExitCode::SUCCESS;
+    }
+    if o.version {
+        print!("{}", VERSION);
+        return ExitCode::SUCCESS;
+    }
+
+    // Operand count checks, GNU order: missing → missing-after → extra.
+    if o.files.len() < 2 {
+        if o.files.is_empty() {
+            eprintln!("{}: missing operand", prog());
+        } else {
+            eprintln!(
+                "{}: missing operand after {}",
+                prog(),
+                lquote(&o.files[o.files.len() - 1])
+            );
         }
-    };
-    for row in comm_lines(&a, &b, &o) {
-        println!("{row}");
+        try_help();
     }
-    ExitCode::SUCCESS
+    if o.files.len() > 2 {
+        eprintln!("{}: extra operand {}", prog(), lquote(&o.files[2]));
+        try_help();
+    }
+
+    if let Some(sep) = o.delim_arg.take() {
+        o.cfg.col_sep = sep;
+    }
+
+    // Open both inputs. GNU primes file1's first line *before* opening
+    // file2, but open errors dominate observably identical diagnostics.
+    let shared = SharedStdin::new(io::stdin());
+    let mut inputs = Vec::with_capacity(2);
+    for n in &o.files {
+        match open_input(n, &shared) {
+            Ok(inp) => inputs.push((n.clone(), inp)),
+            Err(e) => {
+                // find which name failed
+                let idx = inputs.len();
+                fatal(&format!("{}: {}", quotef(&o.files[idx]), os_error_text(&e)));
+            }
+        }
+    }
+
+    let dash_count = o.files.iter().filter(|n| n.as_slice() == b"-").count();
+    let (name0, mut in0) = inputs.remove(0);
+    let (name1, mut in1) = inputs.remove(0);
+    let names = [name0, name1];
+
+    let mut out = io::stdout().lock();
+    let mut code = 0u8;
+    let mut se = io::stderr().lock();
+
+    let result = comm_compare(&mut in0, &mut in1, &o.cfg, &mut out, &mut |d| match d {
+        Diag::DisorderWarning { file } => {
+            let _ = writeln!(se, "{}: file {} is not in sorted order", prog(), file);
+        }
+    });
+    let _ = out.flush();
+
+    match result {
+        Ok((totals, warned)) => {
+            // GNU fcloses both streams before the summary; a second
+            // fclose of stdin ("- -") fails with EBADF and preempts
+            // both --total output and the disorder exit.
+            if dash_count == 2 {
+                let _ = writeln!(se, "{}: -: Bad file descriptor", prog());
+                code = 1;
+            } else {
+                if o.cfg.total && write_total(&mut out, &o.cfg, &totals).is_err() {
+                    let _ = writeln!(se, "{}: write error", prog());
+                    code = 1;
+                }
+                let _ = out.flush();
+                if warned[0] || warned[1] {
+                    let _ = writeln!(se, "{}: input is not in sorted order", prog());
+                    code = 1;
+                }
+            }
+        }
+        Err(CompareError::Read { file, msg }) => {
+            let _ = writeln!(se, "{}: {}: {}", prog(), quotef(&names[file - 1]), msg);
+            code = 1;
+        }
+        Err(CompareError::Write) => {
+            let _ = writeln!(se, "{}: write error", prog());
+            code = 1;
+        }
+        Err(CompareError::FatalDisorder { file }) => {
+            let _ = writeln!(se, "{}: file {} is not in sorted order", prog(), file);
+            code = 1;
+        }
+    }
+    ExitCode::from(code)
 }
