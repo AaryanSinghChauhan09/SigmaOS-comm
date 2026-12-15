@@ -6,7 +6,7 @@
 //! `-z`, `-` shared standard input, and GNU-identical diagnostics.
 
 use sigmaos_comm::{
-    comm_compare, os_error_text, write_total, CheckOrder, CommConfig, CompareError, Diag,
+    comm_compare, os_error_text, quotef, write_total, CheckOrder, CommConfig, CompareError, Diag,
     LineSource, SharedStdin, StdinHandle,
 };
 use std::env;
@@ -68,9 +68,9 @@ fn prog() -> String {
         .unwrap_or_else(|| "comm".into())
 }
 
-/// quote(): locale quoting style → ‘…’ (operand diagnostics).
-fn lquote(name: &[u8]) -> String {
-    format!("‘{}’", String::from_utf8_lossy(name))
+/// quote(): locale quoting style — ‘…’ in UTF-8 locales, '…' otherwise.
+fn lquote(name: &[u8]) -> Vec<u8> {
+    sigmaos_comm::quote_locale(name)
 }
 
 fn try_help() -> ! {
@@ -81,28 +81,6 @@ fn try_help() -> ! {
 fn fatal(msg: &str) -> ! {
     eprintln!("{}: {}", prog(), msg);
     std::process::exit(1);
-}
-
-/// quotef(): shell-escape style — raw when simple, '…' otherwise.
-fn quotef(name: &[u8]) -> String {
-    let simple = name
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'+'));
-    if simple && !name.is_empty() {
-        String::from_utf8_lossy(name).into_owned()
-    } else {
-        let inner: String = name
-            .iter()
-            .flat_map(|&b| {
-                if b == b'\'' {
-                    "'\\''".chars().collect::<Vec<_>>()
-                } else {
-                    vec![b as char]
-                }
-            })
-            .collect();
-        format!("'{}'", inner)
-    }
 }
 
 // ---- getopt_long emulation ("123z", permuting) ----
@@ -315,16 +293,20 @@ fn main() -> ExitCode {
         if o.files.is_empty() {
             eprintln!("{}: missing operand", prog());
         } else {
-            eprintln!(
-                "{}: missing operand after {}",
-                prog(),
-                lquote(&o.files[o.files.len() - 1])
-            );
+            let mut m = prog().into_bytes();
+            m.extend_from_slice(b": missing operand after ");
+            m.extend_from_slice(&lquote(&o.files[o.files.len() - 1]));
+            m.push(b'\n');
+            let _ = io::stderr().write_all(&m);
         }
         try_help();
     }
     if o.files.len() > 2 {
-        eprintln!("{}: extra operand {}", prog(), lquote(&o.files[2]));
+        let mut m = prog().into_bytes();
+        m.extend_from_slice(b": extra operand ");
+        m.extend_from_slice(&lquote(&o.files[2]));
+        m.push(b'\n');
+        let _ = io::stderr().write_all(&m);
         try_help();
     }
 
@@ -342,7 +324,14 @@ fn main() -> ExitCode {
             Err(e) => {
                 // find which name failed
                 let idx = inputs.len();
-                fatal(&format!("{}: {}", quotef(&o.files[idx]), os_error_text(&e)));
+                let mut msg = prog().into_bytes();
+                msg.extend_from_slice(b": ");
+                msg.extend_from_slice(&quotef(&o.files[idx]));
+                msg.extend_from_slice(b": ");
+                msg.extend_from_slice(os_error_text(&e).as_bytes());
+                msg.push(b'\n');
+                let _ = io::stderr().write_all(&msg);
+                std::process::exit(1);
             }
         }
     }
@@ -384,7 +373,15 @@ fn main() -> ExitCode {
             }
         }
         Err(CompareError::Read { file, msg }) => {
-            let _ = writeln!(se, "{}: {}: {}", prog(), quotef(&names[file - 1]), msg);
+            {
+                let mut m = prog().into_bytes();
+                m.extend_from_slice(b": ");
+                m.extend_from_slice(&quotef(&names[file - 1]));
+                m.extend_from_slice(b": ");
+                m.extend_from_slice(msg.as_bytes());
+                m.push(b'\n');
+                let _ = se.write_all(&m);
+            }
             code = 1;
         }
         Err(CompareError::Write) => {
