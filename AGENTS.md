@@ -24,3 +24,7 @@ cargo fmt --check
 ## Component notes
 
 - comm(1)-compatible line comparison tool
+
+## Repository Skill
+
+- Read `.agents/skills/sigmaos-comm-maintenance/SKILL.md` before changing code, tests, manifests, or documentation.
