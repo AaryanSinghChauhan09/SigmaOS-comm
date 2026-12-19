@@ -1,6 +1,6 @@
 ---
 name: sigmaos-comm-maintenance
-description: Maintain SigmaOS-comm (system): comm(1)-compatible line comparison tool
+description: "Maintain SigmaOS-comm (system): comm(1)-compatible line comparison tool"
 ---
 
 # SigmaOS-comm Maintenance & Parity Skill
