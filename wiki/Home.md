@@ -4,7 +4,7 @@ comm(1)-compatible line comparison tool
 
 ## Overview
 
-`SigmaOS-comm` is a SigmaOS component repository. It follows the fleet-wide
+`SigmaOS-comm` — comm(1)-compatible line comparison tool. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 
