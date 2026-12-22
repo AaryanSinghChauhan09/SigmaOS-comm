@@ -15,7 +15,7 @@
 
 ## Contract
 
-- Provides:  comm
+- Provides:  `comm`
 - Depends on:  
 - Interconnect hook: `tools-sigmaos.sh`
 
