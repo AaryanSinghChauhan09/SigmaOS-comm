@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 authors = ["SigmaOS Contributors"]
-description = "SigmaOS comm — compare sorted files line by line"
+description = "comm(1)-compatible line comparison tool"
 license = "GPL-3.0-or-later"
 publish = false
 
